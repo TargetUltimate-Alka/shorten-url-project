@@ -6,8 +6,10 @@
   node_bundler = "esbuild"
   included_files = ["views/**/*.ejs", "views/*.ejs"]
 
+# Static files in "public" (e.g. /style.css) are served by the CDN first;
+# every other path falls through to the Express function below.
+
 [[redirects]]
   from = "/*"
   to = "/.netlify/functions/api/:splat"
   status = 200
-  force = true
