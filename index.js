@@ -1,12 +1,14 @@
 const express = require("express");
 const path = require("path");
 const fs = require("fs");
+const ejs = require("ejs");
 require("dotenv").config();
 
 const urlRoute = require("./route/url");
 const userRoute = require("./route/user");
 const session = require("express-session");
 const { MongoStore } = require("connect-mongo");
+const mongoose = require("mongoose");
 const connectDB = require("./connection/database");
 const URL = require("./model/url");
 
@@ -15,6 +17,16 @@ const PORT = process.env.PORT || 8001;
 
 // Trust proxy for secure cookies behind Netlify / reverse proxy
 app.set("trust proxy", 1);
+
+// When the request arrives through the Netlify rewrite, the function path may be
+// prefixed to the URL. Strip it so Express routes match the public paths.
+const FUNCTION_PREFIX = "/.netlify/functions/api";
+app.use((req, res, next) => {
+  if (req.url.startsWith(FUNCTION_PREFIX)) {
+    req.url = req.url.slice(FUNCTION_PREFIX.length) || "/";
+  }
+  next();
+});
 
 // Middleware to ensure DB connection on serverless requests
 app.use(async (req, res, next) => {
@@ -26,6 +38,21 @@ app.use(async (req, res, next) => {
   next();
 });
 
+// Fail fast with a clear message when the database isn't available
+// (MONGO_URI missing or unreachable) instead of hanging until Mongoose times out.
+// Plain page views (GET /, /user/login, /user/register) still render without it.
+const PAGES_WITHOUT_DB = ["/", "/user/login", "/user/register", "/user/logout", "/favicon.ico"];
+app.use((req, res, next) => {
+  if (mongoose.connection.readyState === 1) return next();
+  if (req.method === "GET" && PAGES_WITHOUT_DB.includes(req.path)) return next();
+  if (req.method === "GET" && req.path === "/style.css") return next();
+  return res
+    .status(503)
+    .send(
+      "Database not configured: set a valid MONGO_URI environment variable to enable accounts, short URLs and analytics."
+    );
+});
+
 // Middleware for body parsing
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -35,6 +62,9 @@ const viewsPath = fs.existsSync(path.join(process.cwd(), "views"))
   ? path.join(process.cwd(), "views")
   : path.join(__dirname, "views");
 
+// Register the engine explicitly: Express otherwise loads it with a dynamic
+// require(), which fails once the function is bundled with esbuild.
+app.engine("ejs", ejs.__express);
 app.set("view engine", "ejs");
 app.set("views", viewsPath);
 
@@ -55,18 +85,25 @@ const sessionOptions = {
   },
 };
 
-if (process.env.MONGO_URI) {
-  try {
-    sessionOptions.store = MongoStore.create({
-      mongoUrl: process.env.MONGO_URI,
-      collectionName: "sessions",
-    });
-  } catch (err) {
-    console.error("MongoStore creation error:", err.message);
-  }
-}
+// Session store: reuse the Mongoose connection instead of letting connect-mongo
+// open its own. connect-mongo's own connection attempt rejects without a handler
+// when MongoDB is unreachable, which crashes the whole serverless function.
+// Until the database is connected, sessions fall back to the in-memory store.
+let mongoSessionMiddleware = null;
+const memorySessionMiddleware = session(sessionOptions);
 
-app.use(session(sessionOptions));
+app.use((req, res, next) => {
+  if (!mongoSessionMiddleware && mongoose.connection.readyState === 1) {
+    mongoSessionMiddleware = session({
+      ...sessionOptions,
+      store: MongoStore.create({
+        client: mongoose.connection.getClient(),
+        collectionName: "sessions",
+      }),
+    });
+  }
+  return (mongoSessionMiddleware || memorySessionMiddleware)(req, res, next);
+});
 
 // Routes
 app.use("/url", urlRoute);
